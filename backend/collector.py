@@ -5,6 +5,8 @@ import json
 import random
 import socket
 import uuid
+import re
+import os
 from datetime import datetime
 import psutil
 
@@ -221,3 +223,154 @@ class LogCollector:
             'rawDetails': 'Generated mock log for demonstration',
             'is_simulated': True
         }
+
+
+class NginxLogParser:
+    """
+    Parses Nginx access & error logs into the SIEM log format.
+    Used by the Filebeat HTTP ingest endpoint.
+    """
+
+    # Combined log format regex
+    # $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
+    ACCESS_PATTERN = re.compile(
+        r'^(?P<remote_addr>\S+)'
+        r'\s+-\s+'
+        r'(?P<remote_user>\S+)'
+        r'\s+\[(?P<time_local>[^\]]+)\]'
+        r'\s+"(?P<request>[^"]*)"'
+        r'\s+(?P<status>\d{3})'
+        r'\s+(?P<body_bytes>\d+|-)'
+        r'(?:\s+"(?P<http_referer>[^"]*)")?'
+        r'(?:\s+"(?P<http_user_agent>[^"]*)")?'
+        r'(?:\s+(?P<http_x_forwarded_for>\S+))?'
+    )
+
+    # Error log regex
+    ERROR_PATTERN = re.compile(
+        r'^(?P<timestamp>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})'
+        r'\s+\[(?P<level>\w+)\]'
+        r'\s+(?P<pid>\d+)#(?P<tid>\d+):'
+        r'\s+\*(?P<conn_id>\d+)?\s*'
+        r'(?P<message>.*)'
+    )
+
+    @staticmethod
+    def parse_access_log(line):
+        match = NginxLogParser.ACCESS_PATTERN.match(line.strip())
+        if not match:
+            return None
+
+        g = match.groupdict()
+        request = g.get('request', '')
+        status = int(g.get('status', 0))
+        remote_addr = g.get('remote_addr', '')
+        user_agent = g.get('http_user_agent', '')
+
+        method, path, protocol = '', '', ''
+        if request:
+            parts = request.split()
+            if len(parts) >= 1:
+                method = parts[0]
+            if len(parts) >= 2:
+                path = parts[1]
+            if len(parts) >= 3:
+                protocol = parts[2]
+
+        level = 'Normal'
+        if status >= 500:
+            level = 'Critical'
+        elif status >= 400:
+            level = 'Anomaly'
+
+        return {
+            'id': str(uuid.uuid4()),
+            'timestamp': datetime.now().isoformat(),
+            'level': level,
+            'source': 'Nginx (Filebeat)',
+            'eventCode': str(status),
+            'message': f'{method} {path} -> {status} from {remote_addr}',
+            'rawDetails': line.strip(),
+            'is_simulated': False,
+            'user': g.get('remote_user', '-'),
+            'metadata': {
+                'remote_addr': remote_addr,
+                'method': method,
+                'path': path,
+                'protocol': protocol,
+                'status': status,
+                'body_bytes': g.get('body_bytes', '0'),
+                'referer': g.get('http_referer', ''),
+                'user_agent': user_agent,
+                'time_local': g.get('time_local', ''),
+                'log_type': 'nginx_access'
+            }
+        }
+
+    @staticmethod
+    def parse_error_log(line):
+        match = NginxLogParser.ERROR_PATTERN.match(line.strip())
+        if not match:
+            return {
+                'id': str(uuid.uuid4()),
+                'timestamp': datetime.now().isoformat(),
+                'level': 'Anomaly',
+                'source': 'Nginx (Filebeat)',
+                'eventCode': 'ERR',
+                'message': line.strip()[:200],
+                'rawDetails': line.strip(),
+                'is_simulated': False,
+                'metadata': {'log_type': 'nginx_error', 'raw': line.strip()}
+            }
+
+        g = match.groupdict()
+        level_str = g.get('level', 'error').lower()
+        level = 'Critical' if level_str in ('emerg', 'alert', 'crit') else \
+                'Anomaly' if level_str in ('error', 'warn') else 'Normal'
+
+        return {
+            'id': str(uuid.uuid4()),
+            'timestamp': datetime.now().isoformat(),
+            'level': level,
+            'source': 'Nginx (Filebeat)',
+            'eventCode': level_str.upper(),
+            'message': g.get('message', '')[:200],
+            'rawDetails': line.strip(),
+            'is_simulated': False,
+            'metadata': {
+                'timestamp_raw': g.get('timestamp', ''),
+                'nginx_level': level_str,
+                'pid': g.get('pid', ''),
+                'tid': g.get('tid', ''),
+                'connection_id': g.get('conn_id', ''),
+                'log_type': 'nginx_error'
+            }
+        }
+
+    @staticmethod
+    def parse(log_entry):
+        if isinstance(log_entry, str):
+            try:
+                log_entry = json.loads(log_entry)
+            except json.JSONDecodeError:
+                return None
+
+        raw = ''
+        log_type = ''
+
+        if isinstance(log_entry, dict):
+            raw = log_entry.get('message', '') or log_entry.get('rawDetails', '') or json.dumps(log_entry)
+            log_type = log_entry.get('log_type', '') or (log_entry.get('fields') or {}).get('log_type', '')
+        else:
+            return None
+
+        if not log_type:
+            if any(kw in raw for kw in ('/nginx/', 'nginx_access', 'nginx access')):
+                log_type = 'nginx_access'
+            elif any(kw in raw for kw in ('[error]', '[warn]', '[emerg]', '[crit]', 'nginx_error', 'nginx error')):
+                log_type = 'nginx_error'
+
+        if 'access' in log_type:
+            return NginxLogParser.parse_access_log(raw)
+        else:
+            return NginxLogParser.parse_error_log(raw)
